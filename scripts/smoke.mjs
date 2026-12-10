@@ -21,6 +21,13 @@ const RESPONSE = join(dir, "openchamber-enhance-response.json")
 const calls = []
 let generateImpl = async () => ({ text: "enhanced text" })
 let createDelayMs = 0
+let waitDelayMs = 0
+let eventsToYield = []
+
+const ended = (sessionID, messageID, text) => ({
+  type: "session.text.ended",
+  data: { sessionID, messageID, partID: "p1", text },
+})
 
 const ctx = {
   session: {
@@ -33,6 +40,11 @@ const ctx = {
       calls.push(["generate", input])
       return generateImpl(input)
     },
+    wait: async (input) => {
+      calls.push(["wait", input])
+      if (waitDelayMs > 0) await sleep(waitDelayMs)
+      return {}
+    },
     remove: async (input) => {
       calls.push(["remove", input])
       return {}
@@ -43,6 +55,17 @@ const ctx = {
       calls.push(["model.default"])
       return { providerID: "opencode-go", id: "deepseek-v4.1-flash" }
     },
+  },
+  event: {
+    subscribe: ({ signal } = {}) =>
+      (async function* () {
+        for (const ev of eventsToYield) {
+          if (signal?.aborted) return
+          await sleep(30)
+          if (signal?.aborted) return
+          yield ev
+        }
+      })(),
   },
 }
 
@@ -82,12 +105,20 @@ const READ_ONLY = [
 ]
 
 // 1. Panel-supplied model wins; temp session carries read-only permissions.
+//    Tool-use scenario: generate returns the preamble segment, the real
+//    answer arrives as a later ended message (plus other-session noise).
 //    Generation is delayed so the poller observes the stage updates.
 generateImpl = async () => {
   await sleep(300)
-  return { text: "enhanced text" }
+  return { text: "Checking the README first…" }
 }
 createDelayMs = 200
+waitDelayMs = 200
+eventsToYield = [
+  ended("ses_temp_1", "m1", "Checking the README first…"),
+  ended("ses_other", "m9", "OTHER SESSION NOISE"),
+  ended("ses_temp_1", "m2", "REAL ENHANCED"),
+]
 calls.length = 0
 const r1 = await send({
   version: 1,
@@ -97,9 +128,9 @@ const r1 = await send({
   directory: "/tmp/proj",
 })
 assert.equal(r1.ok, true)
-assert.equal(r1.text, "enhanced text")
+assert.equal(r1.text, "REAL ENHANCED")
 assert.equal(r1.modelUsed, "mistral/some-model")
-assert.deepEqual(calls.map((c) => c[0]), ["create", "generate", "remove"])
+assert.deepEqual(calls.map((c) => c[0]), ["create", "generate", "wait", "remove"])
 assert.deepEqual(calls[0][1], {
   title: "/enhance",
   location: { directory: "/tmp/proj" },
@@ -108,17 +139,19 @@ assert.deepEqual(calls[0][1], {
 })
 assert.deepEqual(calls[1][1], { sessionID: "ses_temp_1", prompt: "PROMPT" })
 assert.deepEqual(calls[2][1], { sessionID: "ses_temp_1" })
-assert.deepEqual(seenStages, ["starting", "generating"])
-console.log("ok 1 request model + read-only temp session + stage updates")
+assert.deepEqual(seenStages, ["starting", "generating", "finishing"])
+console.log("ok 1 request model + read-only temp session + full-turn collect + stages")
 
-// 2. No model in request: ctx.model.default() supplies it.
+// 2. No model in request: check default model; single-message turn.
 createDelayMs = 0
+waitDelayMs = 0
+eventsToYield = [ended("ses_temp_1", "m1", "enhanced text")]
 generateImpl = async () => ({ text: "enhanced text" })
 calls.length = 0
 const r2 = await send({ version: 1, id: "r2", prompt: "PROMPT2" })
 assert.equal(r2.ok, true)
 assert.equal(r2.modelUsed, "opencode-go/deepseek-v4.1-flash")
-assert.deepEqual(calls.map((c) => c[0]), ["model.default", "create", "generate", "remove"])
+assert.deepEqual(calls.map((c) => c[0]), ["model.default", "create", "generate", "wait", "remove"])
 assert.deepEqual(calls[1][1].model, { providerID: "opencode-go", id: "deepseek-v4.1-flash" })
 assert.deepEqual(calls[1][1].permissions, READ_ONLY)
 console.log("ok 2 default model fallback")
@@ -127,7 +160,7 @@ console.log("ok 2 default model fallback")
 calls.length = 0
 const r3 = await send({ version: 1, id: "r3", prompt: "PROMPT3", sessionId: "ses_open_9" })
 assert.equal(r3.ok, true)
-assert.deepEqual(calls.map((c) => c[0]), ["model.default", "create", "generate", "remove"])
+assert.deepEqual(calls.map((c) => c[0]), ["model.default", "create", "generate", "wait", "remove"])
 assert.equal(calls[2][1].sessionID, "ses_temp_1")
 console.log("ok 3 sessionId ignored")
 

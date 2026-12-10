@@ -68,8 +68,10 @@ Behaviour: generation always runs cold in a read-only temp session on
 the selected/session model (generating through the open session proved
 context-contaminated on the server plugin ctx — see ADR-0003); the
 enhancer prompt instructs the model to read relevant project files/docs
-read-only when the draft depends on them; the dialog shows live working
-state (spinner, stage, elapsed seconds) while generation runs; failures
+read-only when the draft depends on them; the plugin collects the turn's
+final message via session events (a tool-calling agent's first segment
+is only its preamble); the dialog shows live working state (spinner,
+stage, elapsed seconds) while generation runs; failures
 surface in the dialog with Retry and never silently swap models
 (including the free-model quota hint); results are cleaned
 (fence/preamble/quote stripping) before display.

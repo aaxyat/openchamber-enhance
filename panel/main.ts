@@ -290,7 +290,9 @@ async function enhance() {
       stage =
         status === "generating"
           ? `Generating${modelUsed ? ` with ${modelUsed}` : ""}`
-          : "Starting enhancement"
+          : status === "finishing"
+            ? "Finishing"
+            : "Starting enhancement"
       renderStage()
     })
     const cleaned = cleanEnhancedPrompt(text)

@@ -84,6 +84,93 @@ function modelLabel(ref) {
   return ref ? `${ref.providerID}/${ref.id}` : "the default model"
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function eventField(ev, name) {
+  const value = ev?.data?.[name] ?? ev?.[name]
+  return typeof value === "string" ? value : undefined
+}
+
+function eventText(ev) {
+  const value = ev?.data?.text ?? ev?.data?.part?.text ?? ev?.text
+  return typeof value === "string" ? value : ""
+}
+
+/**
+ * Generate and return the turn's FINAL assistant text.
+ *
+ * `session.generate` returns the first generated segment: when the agent
+ * tool-calls (the read-context instruction invites that), the first
+ * segment is its narration preamble, not the answer. So subscribe to the
+ * session's text events first, generate, wait for the agent to stop,
+ * then take the last ended message's text. Falls back to the generate
+ * result when events are unavailable or empty.
+ */
+async function generateFinalText(ctx, sessionID, prompt, stage) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null
+  const endedByMessage = new Map()
+  const deltaByPart = new Map()
+  let collectLoop = null
+
+  if (typeof ctx.event?.subscribe === "function") {
+    try {
+      const stream = ctx.event.subscribe({
+        types: ["session.text.ended", "session.text.delta"],
+        signal: controller?.signal,
+      })
+      collectLoop = (async () => {
+        for await (const ev of stream) {
+          if (eventField(ev, "sessionID") !== sessionID) continue
+          const messageID = eventField(ev, "messageID") ?? eventField(ev, "messageId") ?? "default"
+          const partID = eventField(ev, "partID") ?? eventField(ev, "partId") ?? "part"
+          const text = eventText(ev)
+          if (!text) continue
+          if (ev?.type === "session.text.ended") {
+            if (!endedByMessage.has(messageID)) endedByMessage.set(messageID, new Map())
+            endedByMessage.get(messageID).set(partID, text)
+          } else if (ev?.type === "session.text.delta") {
+            const key = `${messageID}:${partID}`
+            deltaByPart.set(key, (deltaByPart.get(key) ?? "") + text)
+          }
+        }
+      })()
+      collectLoop.catch(() => {})
+    } catch {
+      collectLoop = null
+    }
+  }
+
+  try {
+    const generated = resultText(await ctx.session.generate({ sessionID, prompt }))
+    await stage("finishing")
+    if (typeof ctx.session.wait === "function") {
+      try {
+        await ctx.session.wait({ sessionID })
+      } catch {}
+    }
+    if (collectLoop) {
+      try {
+        await Promise.race([collectLoop, sleep(300)])
+      } catch {}
+    }
+
+    const messages = [...endedByMessage.values()]
+    if (messages.length > 0) {
+      const last = messages[messages.length - 1]
+      return [...last.values()].join("") || generated
+    }
+    if (deltaByPart.size > 0) {
+      const values = [...deltaByPart.values()]
+      return values[values.length - 1] || generated
+    }
+    return generated
+  } finally {
+    try {
+      controller?.abort()
+    } catch {}
+  }
+}
+
 // Applied on top of the agent's rules at temp-session creation: the agent
 // may read the project but never edit, shell out, or spawn subagents.
 // Create-time rules are {action, resource, effect} — the shape the server
@@ -133,8 +220,7 @@ function setup(ctx) {
       await stage("generating", modelLabel(model))
       let text
       try {
-        const result = await ctx.session.generate({ sessionID: session.id, prompt })
-        text = resultText(result)
+        text = await generateFinalText(ctx, session.id, prompt, stage)
       } finally {
         try {
           await ctx.session.remove({ sessionID: session.id })
